@@ -1,0 +1,421 @@
+/// The approved rules as a small model, the real field tied to it, and planted bugs in both.
+/// Limits are literals on purpose: using the code's constants would hide a wrong constant.
+namespace veins
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Act {
+    /// Start over, on no page at all or on a real one, with this many points.
+    Begin { wide: bool, wanted: u32 }
+    /// No time passes, one frame passes, or the tab was hidden for a minute.
+    Wait
+    Frame
+    Hidden
+    /// One frame with the pointer on the page, far outside it, or at no real place.
+    Touch
+    Outside
+    Nowhere
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv struct Seen {
+    on: bool = false
+    /// Whether there is a page at all. Without this, runs on a real page would count as explored
+    /// after the same steps on an empty one.
+    wide: bool = false
+    /// The number of points at the start, and now.
+    began: u32 = 0
+    count: u32 = 0
+    /// Time moved by the last step.
+    moved_us: u32 = 0
+    /// Time since the pointer left, up to two seconds, and what the field thinks is left to heal.
+    idle_us: u32 = 2000000
+    heal_us: u32 = 0
+    /// The first rule that some point broke in the last step, or 0.
+    broke: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Bug { None, LosesPoint, JumpsAfterHidden, HealsLate, LetsPointOut }
+
+@derive(Copy)
+priv struct Rules { bug: Bug = .None }
+
+impl verify.Model<Seen, Act> for Rules {
+    fn init(_m: Self, mut out: Vec<Seen>) { out.push(Seen {}) }
+
+    fn actions(_m: Self, _s: Seen, mut out: Vec<Act>) {
+        out.push(.Begin { wide: false, wanted: 0 })
+        out.push(.Begin { wide: false, wanted: 3 })
+        out.push(.Begin { wide: true, wanted: 0 })
+        out.push(.Begin { wide: true, wanted: 3 })
+        out.push(.Wait)
+        out.push(.Frame)
+        out.push(.Hidden)
+        out.push(.Touch)
+        out.push(.Outside)
+        out.push(.Nowhere)
+    }
+
+    fn step(m: Self, s: Seen, a: Act) -> Option<Seen> {
+        if a is .Begin { wide, wanted } { return .Some(Seen { on: true, wide, began: wanted, count: wanted }) }
+        if !s.on { return .None }
+        let moved: u32 = if a is .Wait { 0 } else if a is .Hidden && m.bug is .JumpsAfterHidden { 60000000 } else { 33000 }
+        let touched = a is .Touch || a is .Outside
+        let idle: u32 = if touched { 0 } else if s.idle_us + moved < 2000000 { s.idle_us + moved } else { 2000000 }
+        let late: u32 = if m.bug is .HealsLate && s.heal_us > 0 { 33000 } else { 0 }
+        .Some(Seen {
+            moved_us: moved
+            idle_us: idle
+            heal_us: 2000000 - idle + (if touched { 0 } else { late })
+            count: if m.bug is .LosesPoint && a is .Touch && s.count > 0 { s.count - 1 } else { s.count }
+            broke: if m.bug is .LetsPointOut && a is .Touch && s.count > 0 { 3 } else { 0 }
+            ..s
+        })
+    }
+
+    fn check(_m: Self, s: Seen, mut broken: Vec<verify.FailureId>) {
+        if s.count != s.began || s.count > 4000 { broken.push(verify.FailureId.invariant("rule 2", .Custom("count_changed"))) }
+        if s.broke != 0 { broken.push(verify.FailureId.invariant("rule ${s.broke}", .Custom("point_broke_rule"))) }
+        if s.moved_us > 33000 { broken.push(verify.FailureId.invariant("rule 5", .Custom("time_jumped"))) }
+        if s.idle_us >= 2000000 && s.heal_us != 0 { broken.push(verify.FailureId.invariant("rule 7", .Custom("still_healing"))) }
+    }
+}
+
+impl verify.Named<Act> for Rules {
+    fn action_name(_m: Self, a: Act) -> str { "$a" }
+}
+
+/// The real field with the buffers a page would lend it.
+priv struct Kit {
+    f: Field
+    nodes: Vec<Spot>
+    exits: Vec<u32>
+    motes: Vec<Mote>
+    points: Vec<Point>
+    /// The step before, to compare with.
+    old_motes: Vec<Mote>
+    old_points: Vec<Point>
+    /// How often a point left a real page and came back in.
+    came_back: u64 = 0
+}
+
+priv fn Kit.new(room: u32) -> Kit {
+    let mote = Mote { vein: 0, at: 0, pace: 0, aside: 0.0, own: 0.0, dx: 0.0, dy: 0.0 }
+    let point = Point { x: 0.0, y: 0.0, glow: 0.0 }
+    Kit {
+        f: Field { width: 0.0, height: 0.0, count: 0, beat_us: 0, heal_us: 0, upright: 0 }
+        nodes: Vec.filled(4096, Spot { x: 0.0, y: 0.0 })
+        exits: Vec.filled(64, 1)
+        motes: Vec.filled(room.to_u64(), mote)
+        points: Vec.filled(room.to_u64(), point)
+        old_motes: Vec.filled(room.to_u64(), mote)
+        old_points: Vec.filled(room.to_u64(), point)
+    }
+}
+
+/// Everything after the buffers are lent runs under a budget of no allocation at all [rule 8].
+@budget(max_heap_allocs: 0)
+priv fn Kit.start(mut k: Kit, seed: u32, w: f32, h: f32, wanted: u32) -> u32 {
+    start(mut k.f, mut k.nodes, mut k.exits, mut k.motes, mut k.points, seed, w, h, wanted)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Kit.step(mut k: Kit, us: u32, touch: Option<Spot>) {
+    for i: u64 in 0..k.points.len() {
+        k.old_motes[i] = k.motes[i]
+        k.old_points[i] = k.points[i]
+    }
+    step(mut k.f, k.nodes, k.exits, mut k.motes, mut k.points, us, touch)
+}
+
+/// Whether the pointer holds any point aside.
+priv fn Kit.pushed(k: Kit) -> bool {
+    for i: u64 in 0..k.f.count.to_u64() {
+        if k.motes[i].dx != 0.0 || k.motes[i].dy != 0.0 { return true }
+    }
+    false
+}
+
+/// True for a real number. NaN and the infinities fail both comparisons.
+priv fn real(v: f32) -> bool { v > -1000000000.0 && v < 1000000000.0 }
+
+/// The first rule that the points break where they are now, or 0.
+priv fn Kit.broken_place(k: Kit) -> u32 {
+    for i: u64 in 0..k.f.count.to_u64() {
+        let p = k.points[i]
+        if !real(p.x) || !real(p.y) || !real(p.glow) || !(p.glow >= 0.0 && p.glow <= 1.0) { return 4 }
+        if p.x < -32.0 || p.y < -32.0 || p.x > k.f.width + 32.0 || p.y > k.f.height + 32.0 { return 3 }
+    }
+    0
+}
+
+/// The first rule that the last step of `us` broke, or 0.
+priv fn Kit.broken(mut k: Kit, us: u32, touch: Option<Spot>) -> u32 {
+    let place = k.broken_place()
+    if place != 0 { return place }
+    let far = 600.0 * (if us < 33000 { us } else { 33000 }).to_f32() / 1000000.0
+    for i: u64 in 0..k.f.count.to_u64() {
+        let was = k.old_points[i]
+        let now = k.points[i]
+        let before = k.old_motes[i]
+        let after = k.motes[i]
+        if after.at < before.at {
+            // Back at a start, which lies in the margin and not on the page itself.
+            let hidden = if k.f.upright == 1 { now.y < 0.0 } else { now.x > k.f.width }
+            if after.at != 0 || !hidden { return 3 }
+            if k.f.width > 0.0 && k.f.height > 0.0 { k.came_back += 1 }
+            continue
+        }
+        let dx = now.x - was.x
+        let dy = now.y - was.y
+        // A thousandth of a pixel for the rounding of the positions themselves.
+        if (dx * dx + dy * dy).sqrt() > far + 0.001 { return 6 }
+        let pushed = (after.dx * after.dx + after.dy * after.dy).sqrt()
+        let held = (before.dx * before.dx + before.dy * before.dy).sqrt()
+        let reached = match touch {
+            .Some(p) => ((was.x - p.x) * (was.x - p.x) + (was.y - p.y) * (was.y - p.y)).sqrt() <= 160.0
+            .None => false
+        }
+        if !reached && pushed > held { return 6 }
+        if k.f.heal_us == 0 && pushed != 0.0 { return 7 }
+    }
+    0
+}
+
+@derive(Copy, Eq)
+priv enum Flaw { None, LosesPoint, LetsPointOut, NotANumber, TwoSteps, Leaps, StaysPushed, ForgetsLeave, NowhereTouches }
+
+/// What the replay really did to the field, so that a hollow run cannot pass for a check.
+@derive(Copy)
+priv struct Tally { steps: u64 = 0, pushed: u64 = 0, healed: u64 = 0 }
+
+/// The real code, driven by the rules. `flaw` plants a bug in it.
+priv struct Real { k: Kit, seen: Seen, flaw: Flaw = .None, tally: Tally = Tally {} }
+
+priv fn Real.new(flaw: Flaw) -> Real { Real { k: Kit.new(3), seen: Seen {}, flaw } }
+
+impl verify.Sut<Seen, Act> for Real {
+    fn reset(mut sut: Self) { sut.seen = Seen {} }
+
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        if a is .Begin { wide, wanted } {
+            let got = sut.k.start(9, if wide { 60.0 } else { 0.0 }, if wide { 40.0 } else { 0.0 }, wanted)
+            sut.seen = Seen { on: true, wide: sut.k.f.width > 0.0, began: got, broke: sut.k.broken_place() }
+            return
+        }
+        if !sut.seen.on { fail verify.Refused {} }
+        let us: u32 = if a is .Wait { 0 } else if a is .Hidden { 60000000 } else { 33000 }
+        let nan = 0.0f32 / 0.0
+        let touch: Option<Spot> = match a {
+            // On top of the first point, so that something is really pushed.
+            .Touch => .Some(Spot { x: sut.k.points[0].x + 3.0, y: sut.k.points[0].y + 2.0 })
+            .Outside => .Some(Spot { x: -5000.0, y: 90000.0 })
+            .Nowhere => .Some(Spot { x: nan, y: 5.0 })
+            _ => .None
+        }
+        let beat = sut.k.f.beat_us
+        let held = sut.k.pushed()
+        sut.k.step(us, touch)
+        sut.tally.steps += 1
+        if a is .Touch && sut.k.pushed() { sut.tally.pushed += 1 }
+        if held && !sut.k.pushed() && sut.k.f.heal_us == 0 { sut.tally.healed += 1 }
+        if sut.flaw is .TwoSteps && a is .Hidden { sut.k.step(us, touch) }
+        let some = sut.k.f.count > 0
+        match sut.flaw {
+            .LosesPoint => { if some && a is .Touch { sut.k.f.count -= 1 } }
+            .LetsPointOut => { if some && a is .Touch { sut.k.points[0].x = sut.k.f.width + 40.0 } }
+            .NotANumber => { if some && a is .Touch { sut.k.points[0].glow = nan } }
+            .Leaps => { if some && a is .Touch { sut.k.points[0].x = 32.0 - sut.k.points[0].x } }
+            .StaysPushed => { if some { sut.k.motes[0].dx = 1.0 } }
+            .ForgetsLeave => { sut.k.f.heal_us = 2000000 }
+            .NowhereTouches => { if a is .Nowhere { sut.k.f.heal_us = 2000000 } }
+            _ => {}
+        }
+        sut.seen.moved_us = (sut.k.f.beat_us + 6400000 - beat) % 6400000
+        let idle = sut.seen.idle_us + sut.seen.moved_us
+        sut.seen.idle_us = if a is .Touch || a is .Outside { 0 } else if idle < 2000000 { idle } else { 2000000 }
+        sut.seen.broke = sut.k.broken(us, touch)
+    }
+
+    fn observe(sut: Self) -> Seen {
+        if !sut.seen.on { return Seen {} }
+        Seen { count: sut.k.f.count, heal_us: sut.k.f.heal_us, ..sut.seen }
+    }
+}
+
+test "rules 2 3 4 5 6 7 9: they hold in every reachable state, and the field follows them" {
+    let sp = verify.spec<Rules, Seen, Act>(Rules {})
+    let space = sp.explore(.{ name: "field", deadlock: true })
+    let real = Real.new(.None)
+    sp.conform(space, mut real, .{ name: "field" })
+
+    // The whole space, 64 steps deep, and the real field did all of it: these counts notice a model
+    // that shrinks, or a replay that never pushes, heals or carries a point off the page.
+    let (states, edges, deep) = match sp.try_explore(.{ name: "field", deadlock: true }).verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => (states, edges, depth)
+        _ => (0u64, 0u64, 0u32)
+    }
+    assert states == 497 && edges == 4964 && deep == 64
+    assert real.tally.steps == 156736 && real.tally.pushed == 2688 && real.tally.healed == 6
+    assert real.k.came_back > 500
+}
+
+test "the checks catch planted bugs, each named by its rule" {
+    let sp = verify.spec<Rules, Seen, Act>(Rules {})
+    let space = sp.explore(.{ name: "field", deadlock: true })
+    verify.assert_all_break([
+        verify.breaks(
+            "rule 2, model: a touch loses a point",
+            verify.spec<Rules, Seen, Act>(Rules { bug: .LosesPoint }).try_explore(.{ name: "field" }).verdict,
+            op: .Some("rule 2"), kind: .Some(.Custom("count_changed")),
+        ),
+        verify.breaks(
+            "rule 3, model: a touch pushes a point off the page",
+            verify.spec<Rules, Seen, Act>(Rules { bug: .LetsPointOut }).try_explore(.{ name: "field" }).verdict,
+            op: .Some("rule 3"), kind: .Some(.Custom("point_broke_rule")),
+        ),
+        verify.breaks(
+            "rule 5, model: a hidden minute passes at once",
+            verify.spec<Rules, Seen, Act>(Rules { bug: .JumpsAfterHidden }).try_explore(.{ name: "field" }).verdict,
+            op: .Some("rule 5"), kind: .Some(.Custom("time_jumped")),
+        ),
+        verify.breaks(
+            "rule 7, model: healing takes a frame too long",
+            verify.spec<Rules, Seen, Act>(Rules { bug: .HealsLate }).try_explore(.{ name: "field" }).verdict,
+            op: .Some("rule 7"), kind: .Some(.Custom("still_healing")),
+        ),
+        verify.breaks("rule 2, code: a touch loses a point", sp.try_conform(space, mut Real.new(.LosesPoint), .{ name: "field" }), .{}),
+        verify.breaks("rule 3, code: a point leaves the margin", sp.try_conform(space, mut Real.new(.LetsPointOut), .{ name: "field" }), .{}),
+        verify.breaks("rule 4, code: a brightness is not a number", sp.try_conform(space, mut Real.new(.NotANumber), .{ name: "field" }), .{}),
+        verify.breaks("rule 5, code: a hidden minute moves two steps", sp.try_conform(space, mut Real.new(.TwoSteps), .{ name: "field" }), .{}),
+        verify.breaks("rule 6, code: a point leaps", sp.try_conform(space, mut Real.new(.Leaps), .{ name: "field" }), .{}),
+        verify.breaks("rule 7, code: a push never fades", sp.try_conform(space, mut Real.new(.StaysPushed), .{ name: "field" }), .{}),
+        verify.breaks("rule 7, code: the pointer never leaves", sp.try_conform(space, mut Real.new(.ForgetsLeave), .{ name: "field" }), .{}),
+        verify.breaks("rule 9, code: a pointer at no real place touches", sp.try_conform(space, mut Real.new(.NowhereTouches), .{ name: "field" }), .{}),
+    ])
+}
+
+// ── sampled: real sizes, real numbers of points ────────────────────────────────────────────────
+
+/// One made-up visit: a page, a number of points, and a wandering pointer. Returns the rule it broke.
+priv fn visit(mut k: Kit, mut r: std.rand.Rng, wanted: u32, frames: u32) -> u32 {
+    let w = r.range_f32(0.0, 2600.0)
+    let h = r.range_f32(0.0, 1600.0)
+    let count = k.start(r.below(1000000).to_u32(), w, h, wanted)
+    if count != (if wanted < 4000 { wanted } else { 4000 }) { return 2 }
+    if k.broken_place() != 0 { return k.broken_place() }
+    let at = Spot { x: r.range_f32(-100.0, w + 100.0), y: r.range_f32(-100.0, h + 100.0) }
+    for _ in 0..frames {
+        let us = if r.below(20) == 0 { 60000000u32 } else { r.below(40000).to_u32() }
+        if r.below(30) == 0 { at = Spot { x: r.range_f32(-100.0, w + 100.0), y: r.range_f32(-100.0, h + 100.0) } }
+        at = Spot { x: at.x + r.range_f32(-30.0, 30.0), y: at.y + r.range_f32(-30.0, 30.0) }
+        let touch: Option<Spot> = if r.below(3) == 0 { .None } else { .Some(at) }
+        k.step(us, touch)
+        let rule = k.broken(us, touch)
+        if rule != 0 { return rule }
+        if k.f.count != count { return 2 }
+    }
+    0
+}
+
+test "rules 2 3 4 5 6, sampled: full visits with up to 4000 points" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let k = Kit.new(4000)
+    for wanted in [4000u32, 1, 1400, 4001, 4000000000] { assert visit(mut k, mut r, wanted, 120) == 0 }
+    assert k.came_back > 100
+}
+
+@tag("tape")
+test "rules 2 3 4 5 6 9, sampled: small visits of any size" (seed: u64, mut t: std.Tape) {
+    let r = std.rand.seeded(t.draw<u64>())
+    let k = Kit.new(6)
+    assert visit(mut k, mut r, t.pick(7).to_u32(), 1 + t.pick(30).to_u32()) == 0
+}
+
+test "rule 9, sampled: odd sizes and pointers" {
+    let nan = 0.0f32 / 0.0
+    let huge = 1.0f32 / 0.0
+    let k = Kit.new(50)
+    let odd: Vec<f32> = [0.0, -0.0, 1.0, -300.0, nan, huge, -huge, 100000000.0, 0.00001, 1440.0]
+    for w in odd {
+        for h in odd {
+            let _ = k.start(3, w, h, 50)
+            assert k.broken_place() == 0
+            for x in odd {
+                for y in odd {
+                    k.step(33000, .Some(Spot { x, y }))
+                    assert k.broken(33000, .Some(Spot { x, y })) == 0
+                }
+            }
+        }
+    }
+}
+
+/// Whether two fields draw the same picture, to within `slack` pixels.
+priv fn alike(a: Kit, b: Kit, slack: f32) -> bool {
+    if a.f.count != b.f.count { return false }
+    for i: u64 in 0..a.f.count.to_u64() {
+        let p = a.points[i]
+        let q = b.points[i]
+        if !((p.x - q.x).abs() <= slack && (p.y - q.y).abs() <= slack && p.glow == q.glow) { return false }
+    }
+    true
+}
+
+/// Two runs of the same visit. The second one may start from another seed or miss one step.
+priv fn repeats(seed: u32, other_seed: u32, skip: u32) -> bool {
+    let a = Kit.new(4000)
+    let b = Kit.new(4000)
+    let _ = a.start(seed, 1440.0, 900.0, 4000)
+    // Leftovers from an earlier start must not show.
+    let _ = b.start(seed + 77, 390.0, 844.0, 4000)
+    b.step(20000, .Some(Spot { x: 100.0, y: 100.0 }))
+    let _ = b.start(other_seed, 1440.0, 900.0, 4000)
+    for n: u32 in 0..90 {
+        let touch: Option<Spot> = if n % 40 < 30 { .Some(Spot { x: 400.0 + n.to_f32() * 6.0, y: 300.0 }) } else { .None }
+        a.step(16667, touch)
+        if n != skip { b.step(16667, touch) }
+    }
+    alike(a, b, 0.0)
+}
+
+test "rule 1, sampled: the same visit gives the same picture" (seed: u64) {
+    let s = seed.to_u32()
+    assert repeats(s, s, 1000)
+    // The comparison can fail: another seed and a missing step both show.
+    assert !repeats(s, s + 1, 1000)
+    assert !repeats(s, s, 50)
+}
+
+test "rule 7, sampled: two seconds after the pointer leaves, it is as if it had never been there" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let touched = Kit.new(4000)
+    let alone = Kit.new(4000)
+    let _ = touched.start(seed.to_u32(), 1440.0, 900.0, 4000)
+    let _ = alone.start(seed.to_u32(), 1440.0, 900.0, 4000)
+    let at = Spot { x: r.range_f32(200.0, 1200.0), y: r.range_f32(100.0, 800.0) }
+    for _ in 0..120 {
+        at = Spot { x: at.x + r.range_f32(-40.0, 40.0), y: at.y + r.range_f32(-40.0, 40.0) }
+        touched.step(16667, .Some(at))
+        alone.step(16667, .None)
+    }
+    // It did push something, or the rest would prove nothing.
+    assert !alike(touched, alone, 20.0)
+    for _ in 0..120 {
+        touched.step(16667, .None)
+        alone.step(16667, .None)
+    }
+    assert alike(touched, alone, 0.01)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn grows() {
+    let v: Vec<u32> = []
+    v.push(1)
+}
+
+test "rule 8: the budget that start and step run under does catch an allocation" {
+    provide { std.r#test.TrapChild } {
+        std.r#test.expect_trap_msg("heap_budget_exceeded", { => grows() })
+    }
+}

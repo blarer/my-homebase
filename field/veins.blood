@@ -1,0 +1,281 @@
+/// Points that drift along branching currents, part around a pointer, and heal.
+///
+/// A pure core. It has no clock, no randomness and no memory of its own: the caller lends every
+/// buffer, and the same calls always give the same picture. `RULES.md` has the approved rules, and
+/// the numbers in brackets refer to them.
+namespace veins
+
+/// [2] The most points there can ever be.
+pub const MOST: u32 = 4000
+/// Veins and nodes per vein. A power of two, so that an index is kept in range with a mask.
+pub const VEINS: u32 = 64
+pub const NODES: u32 = 64
+/// Fixed-point progress along a vein: this many units from one node to the next.
+pub const UNIT: u32 = 65536
+
+/// [3] How far outside the page a point may be.
+pub const MARGIN: f32 = 32.0
+/// [6] The pointer's reach, and the speed limit. The limit is a little under the approved 600 px/s,
+/// so that rounding cannot carry a point over it.
+pub const REACH: f32 = 160.0
+pub const FASTEST: f32 = 595.0
+/// [7] How long a push may take to heal.
+const HEAL_US: u32 = 2_000_000
+/// How hard the pointer pushes, in px/s at its centre, and the share of the push that fades per second.
+const PUSH: f32 = 420.0
+const FADE: f32 = 3.6
+/// One heartbeat, in microseconds, and how much of a vein one beat spans, in units.
+const BEAT_US: u32 = 6_400_000
+const WAVE: f32 = 1_900_000.0
+/// Larger pages than this are treated as this large, so that positions keep their precision.
+const WIDEST: f32 = 16384.0
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Spot { pub x: f32, pub y: f32 }
+
+const NOWHERE: Spot = Spot { x: -1_000_000.0, y: -1_000_000.0 }
+
+/// What the page draws: a position in CSS pixels and a brightness from 0 to 1.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Point { pub x: f32, pub y: f32, pub glow: f32 }
+
+/// One travelling point: where it is on which vein, and how far the pointer has pushed it aside.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Mote {
+    pub vein: u32
+    pub at: u32
+    /// Units per millisecond.
+    pub pace: u32
+    pub aside: f32
+    pub own: f32
+    pub dx: f32
+    pub dy: f32
+}
+
+/// Everything that is not per point.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Field {
+    pub width: f32
+    pub height: f32
+    pub count: u32
+    pub beat_us: u32
+    /// Time left until every push must be gone. Nonzero while the pointer is on the page.
+    pub heal_us: u32
+    pub upright: u32
+}
+
+// ── small promises, proved by Blood Oath ───────────────────────────────────────────────────────
+
+/// [2] No more than fits the buffers.
+pub fn fits(wanted: u32, room: u32) -> u32
+    ensures { r => r <= wanted && r <= room && (r == wanted || r == room) }
+{
+    if wanted < room { wanted } else { room }
+}
+
+/// [2] And never more than 4,000.
+pub fn capped(n: u32) -> u32
+    ensures { r => r <= 4000 && r <= n }
+{
+    if n < 4000 { n } else { 4000 }
+}
+
+/// [5] The time one step moves, whatever the time that has passed.
+pub fn step_us(passed: u32) -> u32
+    ensures { r => r <= 33000 && r <= passed }
+{
+    if passed < 33000 { passed } else { 33000 }
+}
+
+/// [7] What is left of the healing time after `us` without a touch. It never grows, and it reaches 0.
+pub fn heal_left(left: u32, us: u32) -> u32
+    ensures { r => r <= left }
+{
+    if us < left { left - us } else { 0 }
+}
+
+/// [3] Progress along a vein that ends at `exit`. A point that passes the end is back at the start.
+pub fn travel(to: u32, exit: u32) -> u32
+    requires exit > 0
+    ensures { r => r < exit && (r == to || r == 0) }
+{
+    if to < exit { to } else { 0 }
+}
+
+// ── numbers ────────────────────────────────────────────────────────────────────────────────────
+
+/// `v` between `lo` and `hi`. Anything that is not a number becomes `lo`.
+fn within(v: f32, lo: f32, hi: f32) -> f32 {
+    if v > lo { if v < hi { v } else { hi } } else { lo }
+}
+
+fn smooth(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+/// A repeatable number from 0 to 1 for the twig `id` of tree `tree`.
+fn twig(seed: u32, tree: u32, level: u32, id: u32, part: u32) -> f32 {
+    let key = (((tree.to_u64() * 8 + level.to_u64()) * 64 + id.to_u64()) * 64) + part.to_u64()
+    (std.rand.splitmix_word(seed.to_u64(), key) >> 44).to_f32() / 1048576.0
+}
+
+// ── start ──────────────────────────────────────────────────────────────────────────────────────
+
+/// Lays out the veins and spreads the points over them. Returns the number of points, which never
+/// changes afterwards [2]. The buffers must hold `VEINS * NODES` nodes and `VEINS` exits.
+pub fn start(
+    mut f: Field, mut nodes: [Spot], mut exits: [u32], mut motes: [Mote], mut points: [Point],
+    seed: u32, width: f32, height: f32, wanted: u32,
+) -> u32
+    requires nodes.len() == 4096 && exits.len() == 64
+{
+    let w = within(width, 0.0, WIDEST)
+    let h = within(height, 0.0, WIDEST)
+    let room = if motes.len() < points.len() { motes.len() } else { points.len() }
+    let count = capped(fits(wanted, if room < 4000 { room.to_u32() } else { MOST }))
+    f = Field { width: w, height: h, count, beat_us: 0, heal_us: 0, upright: if h > w { 1 } else { 0 } }
+
+    for v: u32 in 0..VEINS { exits[v.to_u64()] = grow(f, mut nodes, seed, v) }
+
+    let gap = spacing(f)
+    let rng = std.rand.seeded(seed.to_u64())
+    for i: u64 in 0..count.to_u64() {
+        let vein = (rng.next() & 63).to_u32()
+        let exit = exits[vein.to_u64()]
+        let px_per_s = rng.range_f32(16.0, 44.0)
+        let a = rng.range_f32(-1.0, 1.0)
+        // Most points keep to the middle of the current, and a few stray far from it.
+        let stray: f32 = if rng.below(9) == 0 { 4.5 } else { 1.0 }
+        motes[i] = Mote {
+            vein
+            at: travel(within(rng.unit_f32() * exit.to_f32(), 0.0, 8000000.0).to_u32(), exit)
+            pace: within(px_per_s * 65.536 / gap, 1.0, 4000.0).to_u32()
+            aside: a * a * a * stray
+            own: rng.unit_f32()
+            dx: 0.0
+            dy: 0.0
+        }
+        points[i] = place(f, nodes, motes[i])
+    }
+    count
+}
+
+/// Distance between two nodes, measured along the flow.
+fn spacing(f: Field) -> f32 {
+    let long = if f.upright == 1 { f.height } else { f.width }
+    (long + 2.0 * MARGIN + 8.0) / (NODES - 1).to_f32()
+}
+
+/// Lays out one vein, and returns where it leaves the page. Veins of one tree share their first
+/// stretch, then part at each level, so many paths make one trunk.
+fn grow(f: Field, mut nodes: [Spot], seed: u32, vein: u32) -> u32 {
+    let tree = vein >> 5
+    let leaf = vein & 31
+    let gap = spacing(f)
+    let long = if f.upright == 1 { f.height } else { f.width }
+    let wide = if f.upright == 1 { f.width } else { f.height }
+    let spread = within(1.5 * wide / (long + 1.0), 0.5, 1.1)
+    let base: f32 = if tree == 0 { 0.26 } else { 0.72 }
+    let across = wide * (base + 0.1 * (twig(seed, tree, 0, 0, 63) - 0.5))
+    let slope: f32 = 0.0
+    let exit = (NODES - 1) * UNIT
+    let gone = false
+    for k: u32 in 0..NODES {
+        // Straight at first; then one fork about every nine nodes.
+        let level = if k < 6 { 0 } else if k > 41 { 5 } else { 1 + (k - 6) / 9 }
+        let id = leaf >> (5 - level)
+        // At a fork one branch keeps nearly straight on, and the other turns away from it.
+        let side: f32 = if level == 0 { 0.0 } else if (id & 1) == 0 { -1.0 } else { 1.0 }
+        let straight = (twig(seed, tree, level, id >> 1, 61) < 0.5) == ((id & 1) == 0)
+        let turn = if straight { 0.14 } else { 0.5 + 0.7 * twig(seed, tree, level, id, 62) }
+        let lean = side * turn * (1.0 - 0.08 * level.to_f32())
+        let sway = 0.9 * (twig(seed, tree, level, id, k >> 2) - 0.5)
+        slope += ((lean + sway) * spread - slope) * 0.24
+        if k > 0 { across += slope * gap }
+        // The current runs from right to left, or from top to bottom on an upright page.
+        let along = k.to_f32() * gap - MARGIN + 4.0
+        let spot = if f.upright == 1 { Spot { x: across, y: along } } else { Spot { x: long - along, y: across } }
+        nodes[(vein * NODES + k).to_u64()] = spot
+        if !gone && k > 0 && !on_page(f, spot) {
+            gone = true
+            exit = k * UNIT
+        }
+    }
+    exit
+}
+
+/// [3] On the page or in the margin around it.
+pub fn on_page(f: Field, p: Spot) -> bool {
+    p.x >= -MARGIN && p.x <= f.width + MARGIN && p.y >= -MARGIN && p.y <= f.height + MARGIN
+}
+
+// ── step ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Where the current alone carries a point, and how bright it is there.
+fn place(f: Field, nodes: [Spot], m: Mote) -> Point {
+    let k = m.at / UNIT
+    let part = (m.at % UNIT).to_f32() / 65536.0
+    let i = ((m.vein & 63) * NODES + (if k < 62 { k } else { 62 })).to_u64()
+    let a = nodes[i]
+    let b = nodes[i + 1]
+    // A trunk is wide and a twig is thin.
+    let left = 1.0 - m.at.to_f32() / 4128768.0
+    let aside = m.aside * (3.5 + 15.0 * left * left)
+    let x = a.x + (b.x - a.x) * part + (if f.upright == 1 { aside } else { 0.0 })
+    let y = a.y + (b.y - a.y) * part + (if f.upright == 1 { 0.0 } else { aside })
+    // The beat runs down the vein: a quick rise, then a slow fall.
+    let turn = f.beat_us.to_f32() / 6_400_000.0 - m.at.to_f32() / WAVE + 0.06 * m.own + 4.0
+    let phase = turn - turn.floor()
+    let rise = if phase < 0.18 { smooth(phase / 0.18) } else { smooth(1.0 - (phase - 0.18) / 0.82) }
+    Point {
+        x: within(x, -MARGIN, f.width + MARGIN)
+        y: within(y, -MARGIN, f.height + MARGIN)
+        glow: within(0.12 + 0.3 * m.own + 0.58 * rise * rise, 0.0, 1.0)
+    }
+}
+
+/// Moves everything on by `passed_us`, at most 33 ms [5]. `touch` is the pointer, if there is one.
+pub fn step(
+    mut f: Field, nodes: [Spot], exits: [u32], mut motes: [Mote], mut points: [Point],
+    passed_us: u32, touch: Option<Spot>,
+)
+    requires nodes.len() == 4096 && exits.len() == 64
+{
+    let us = step_us(passed_us)
+    // [9] A pointer that is nowhere, or not a number, does not touch anything.
+    let finger = touch ?? NOWHERE
+    let touched = finger.x > NOWHERE.x && finger.x < -NOWHERE.x && finger.y > NOWHERE.y && finger.y < -NOWHERE.y
+    if !touched { finger = NOWHERE }
+    f.heal_us = if touched { HEAL_US } else { heal_left(f.heal_us, us) }
+    f.beat_us = (f.beat_us + us) % BEAT_US
+    let seconds = us.to_f32() / 1_000_000.0
+    let keep: f32 = if f.heal_us == 0 { 0.0 } else { 1.0 - FADE * seconds }
+    let most = FASTEST * seconds
+
+    for i: u64 in 0..f.count.to_u64() {
+        let m = motes[i]
+        let was = points[i]
+        let at = travel(m.at + m.pace * us / 1000, exits[m.vein.to_u64()])
+        if at < m.at {
+            // [3] It left the page, so it comes back in at the start of another vein.
+            motes[i] = Mote { vein: (m.vein + 1 + (i % 61).to_u32()) & 63, at: 0, dx: 0.0, dy: 0.0, ..m }
+            points[i] = place(f, nodes, motes[i])
+            continue
+        }
+        let ox = was.x - finger.x
+        let oy = was.y - finger.y
+        let far = (ox * ox + oy * oy).sqrt()
+        // [6] Only within reach, and softer towards its edge.
+        let push = if far < REACH && far > 0.01 { PUSH * seconds * (1.0 - far / REACH) / far } else { 0.0 }
+        let dx = (m.dx + ox * push) * keep
+        let dy = (m.dy + oy * push) * keep
+        let now = place(f, nodes, Mote { at, ..m })
+        // Towards where it belongs, but never faster than the limit [6] and never off the page [3].
+        let gx = within(now.x + dx, -MARGIN, f.width + MARGIN) - was.x
+        let gy = within(now.y + dy, -MARGIN, f.height + MARGIN) - was.y
+        let gap = (gx * gx + gy * gy).sqrt()
+        let share = if gap > most { most / gap } else { 1.0 }
+        motes[i].at = at
+        motes[i].dx = dx
+        motes[i].dy = dy
+        points[i] = Point { x: was.x + gx * share, y: was.y + gy * share, glow: now.glow }
+    }
+}

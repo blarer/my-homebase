@@ -1,0 +1,18 @@
+// The rest after a subtraction is never more than what was there, and 0 is below everything.
+attach entry := fn(left, us, _, _) =>
+    let P = fn(v: Nat) => Holds(le(v,left));
+    let rest = sub(left,us);
+    let check = branch(le(rest,left),returned(rest),fault);
+    let zero = branch(le(0,left),returned(0),fault);
+    decide_path(True,P,lt(us,left),guard(le(us,left),check),zero,
+        fn(h) =>
+            let hu = le_trans(us,Succ(us),left,le_next(us),h);
+            let hr = rewrite(restore(us,left,hu),Le(rest),le_add_left(us,rest));
+            safe_guard(True,P,le(us,left),check,hu,
+            take_yes(True,P,le(rest,left),returned(rest),fault,hr,
+            done(True,P,rest,refl,hr))),
+        fn(_) =>
+            take_yes(True,P,le(0,left),returned(0),fault,refl,
+            done(True,P,0,refl,refl)))
+
+attach live := pair(refl,refl)
