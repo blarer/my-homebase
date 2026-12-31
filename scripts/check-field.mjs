@@ -1,10 +1,13 @@
 // Holds the built WebAssembly module, not only its source, to the rules in field/RULES.md.
 // These are samples. The proofs and the full tests are in field/ and run while it is built.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 
 const file = await readFile(new URL("../src/field/field.wasm", import.meta.url));
+const origin = JSON.parse(await readFile(new URL("../src/field/field.wasm.json", import.meta.url), "utf8"));
+assert.equal(createHash("sha256").update(file).digest("hex"), origin.sha256, "the module is the recorded one");
 const module = await WebAssembly.compile(file);
 assert.deepEqual(WebAssembly.Module.imports(module), [], "it asks the page for nothing");
 const size = gzipSync(file, { level: 9 }).length;

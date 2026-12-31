@@ -8,13 +8,17 @@ gives it time, a size and the pointer, and draws the points it returns with WebG
 
 ```sh
 npm ci
-npm run field     # field/ -> src/field/field.wasm, needs Nix
 npm run dev       # http://127.0.0.1:5173
 npm run check     # types
 npm test          # the built module against its rules
 npm run build     # dist/
 npm run preview   # dist/ as Cloudflare serves it, with redirects and headers
+npm run field     # after a change in field/: builds src/field/field.wasm again, needs Nix
 ```
+
+The built module is committed so that the page builds with npm alone. `src/field/field.wasm.json` has
+its SHA-256, compiler version and build command, and the GitHub workflow builds it again from source
+and stops if the file differs.
 
 | Path | |
 |---|---|

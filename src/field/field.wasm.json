@@ -1,0 +1,6 @@
+{
+  "sha256": "b933cb25636830f16d4a11001119b3681af3f8c291271b72806d1073bce83357",
+  "blood": "0.0.25",
+  "source": "field/",
+  "build": "npm run field"
+}

@@ -5,7 +5,5 @@ build/
 .env*
 *.tsbuildinfo
 .DS_Store
-# built from field/ by `npm run field`
-src/field/field.wasm
 AGENTS.md
 GEMINI.md
