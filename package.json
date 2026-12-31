@@ -1,36 +1,26 @@
 {
   "name": "my-homebase",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "build:cf": "opennextjs-cloudflare build",
-    "preview:cf": "opennextjs-cloudflare build && wrangler dev",
-    "deploy:cf": "opennextjs-cloudflare build && wrangler deploy",
-    "start": "next start",
-    "lint": "next lint",
-    "sync:repos": "node scripts/sync-repos.mjs",
-    "test": "node scripts/test-treemap.mjs && node scripts/test-band-probe.mjs && node scripts/test-privacy.mjs",
-    "test:acceptance": "node scripts/test-acceptance.mjs",
-    "screens": "node scripts/capture-screens.mjs",
-    "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs"
+    "dev": "vite --host 127.0.0.1",
+    "field": "scripts/build-field.sh",
+    "check": "tsc --noEmit",
+    "test": "node scripts/check-field.mjs",
+    "build": "vite build && vite build --ssr src/entry-server.tsx --outDir build/server && node scripts/prerender.mjs",
+    "preview": "wrangler dev --ip 127.0.0.1",
+    "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "next": "^15.3.9",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "@astryxdesign/core": "^0.7.16",
-    "@astryxdesign/theme-chocolate": "^0.7.16",
-    "@heroicons/react": "^2.2.0",
-    "@stylexjs/stylex": "^0.19.2"
+    "@solidjs/web": "2.0.6",
+    "solid-js": "2.0.6"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3",
-    "@opennextjs/cloudflare": "^1.19.0",
-    "eslint": "^9",
-    "eslint-config-next": "^15.3.9",
-    "wrangler": "^4.81.1",
-    "@astryxdesign/cli": "0.7.16"
+    "@solidjs/vite-plugin": "3.0.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "wrangler": "4.177.0"
   }
 }

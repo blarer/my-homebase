@@ -1,0 +1,169 @@
+@font-face {
+  font-family: "Commit Mono";
+  src: url("./assets/commit-mono.woff2") format("woff2");
+}
+
+/* Registered, so that a change between dark and light fades instead of jumping. */
+@property --bg { syntax: "<color>"; inherits: true; initial-value: #070405; }
+@property --text { syntax: "<color>"; inherits: true; initial-value: #e9cfc9; }
+@property --muted { syntax: "<color>"; inherits: true; initial-value: #ab8c8d; }
+@property --line { syntax: "<color>"; inherits: true; initial-value: #321c22; }
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #e83a50; }
+
+:root {
+  color-scheme: dark light;
+  --bg: #070405;
+  --text: #e9cfc9;
+  --muted: #ab8c8d;
+  --line: #321c22;
+  --accent: #e83a50;
+  --ease: cubic-bezier(0.2, 0.7, 0.1, 1);
+
+  background: var(--bg);
+  color: var(--text);
+  font: 400 1.0625rem / 1.75 "Commit Mono", ui-monospace, monospace;
+  -webkit-text-size-adjust: 100%;
+  transition:
+    --bg 600ms ease,
+    --text 600ms ease,
+    --muted 600ms ease,
+    --line 600ms ease,
+    --accent 600ms ease;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #fbf4f2;
+    --text: #3a2226;
+    --muted: #6b5055;
+    --line: #dfcbc7;
+    --accent: #b3152f;
+  }
+}
+
+::selection {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+body,
+h1,
+p {
+  margin: 0;
+  font: inherit;
+}
+
+canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  /* The tallest the window gets, so a phone's address bar does not resize the field. */
+  height: 100lvh;
+  opacity: 0;
+  transition: opacity 400ms ease;
+
+  &.shown {
+    opacity: 1;
+    transition-duration: 1800ms;
+  }
+}
+
+main {
+  position: relative;
+  box-sizing: border-box;
+  display: grid;
+  min-height: 100svh;
+  padding: max(2rem, 12svh) max(1.75rem, 11vw);
+  align-content: end;
+  justify-content: start;
+}
+
+.words > * {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: arrive 1100ms var(--ease) backwards;
+  }
+
+  &:nth-child(2) { animation-delay: 110ms; }
+  &:nth-child(3) { animation-delay: 220ms; }
+}
+
+/* Never from nothing: the words can be read from the first frame on. */
+@keyframes arrive {
+  from {
+    opacity: 0.3;
+    transform: translateY(0.6rem);
+  }
+}
+
+p {
+  color: var(--muted);
+}
+
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 2rem;
+  margin-top: 2.25rem;
+}
+
+a {
+  position: relative;
+  /* A finger needs more room than the letters take. */
+  padding-block: 0.4rem;
+  color: var(--text);
+  text-decoration: none;
+  outline: 2px solid transparent;
+  outline-offset: 0.35rem;
+  border-radius: 1px;
+
+  &::before,
+  &::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0.45rem;
+    height: 1px;
+    background: var(--muted);
+    opacity: 0.55;
+  }
+
+  &::after {
+    background: var(--accent);
+    opacity: 1;
+    transform: scaleX(0);
+    transform-origin: right;
+    transition: transform 500ms var(--ease);
+  }
+
+  &:focus-visible {
+    outline-color: var(--accent);
+  }
+
+  &:focus-visible::after,
+  &:active::after {
+    transform: scaleX(1);
+    transform-origin: left;
+  }
+
+  @media (hover: hover) {
+    &:hover::after {
+      transform: scaleX(1);
+      transform-origin: left;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    &::after {
+      transition: none;
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  canvas {
+    display: none;
+  }
+
+  a {
+    text-decoration: underline;
+  }
+}
