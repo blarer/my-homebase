@@ -1,14 +1,8 @@
-name: Deploy
+name: Site
 
-# The site runs on Cloudflare Workers, but the only thing wired to this repo
-# was a leftover Vercel webhook from an earlier setup, so nothing published the
-# Worker on merge and every deploy had to be run by hand. That made the nightly
-# snapshot refresh a dead end: it could open a pull request, and merging it
-# changed nothing that visitors could see.
-#
-# Deploys main on push, so merging a data refresh publishes it.
-
+# Builds and checks every pull request. A push to main also publishes to Cloudflare.
 on:
+  pull_request:
   push:
     branches: [main]
   workflow_dispatch:
@@ -17,53 +11,30 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy
-  cancel-in-progress: false
+  group: site-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  deploy:
+  site:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version-file: .node-version
           cache: npm
-
+      - uses: cachix/install-nix-action@v31
       - run: npm ci
-
-      # The snapshot is inlined into the build, so the privacy and layout
-      # checks run before anything is published rather than after.
-      - name: Verify the snapshot is public-only and current
-        env:
-          # Public endpoints only, so the built-in token is enough.
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Fail rather than publish on a gate that could not run.
-          REQUIRE_NAME_CHECK: '1'
-        run: node scripts/test-privacy.mjs
-
-      - name: Check the treemap and hover probe still hold
-        run: |
-          node scripts/test-treemap.mjs
-          node scripts/test-band-probe.mjs
-
-      # Fail here with an explanation rather than letting wrangler die with a
-      # generic auth error several minutes into a build.
-      - name: Check deploy credentials
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "::error::CLOUDFLARE_API_TOKEN is not set, so this cannot deploy."
-            echo "Create a token with the 'Edit Cloudflare Workers' template at"
-            echo "https://dash.cloudflare.com/profile/api-tokens then run:"
-            echo "  gh secret set CLOUDFLARE_API_TOKEN --repo blarer/my-homebase"
-            exit 1
-          fi
-
-      - name: Build and deploy
+      # The built module is committed, for builders without Nix. Build it again from source, which
+      # also runs the field's own tests, and stop unless the result is the same file.
+      - run: npm run field
+      - run: git diff --exit-code -- src/field/field.wasm src/field/field.wasm.json
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx opennextjs-cloudflare build && npx wrangler deploy
+        run: npm run deploy

@@ -1,8 +1,8 @@
 name = "my-homebase"
-compatibility_date = "2025-04-10"
-compatibility_flags = ["nodejs_compat"]
-main = ".open-next/worker.js"
+compatibility_date = "2026-12-01"
 
+# Static files only. The route to louds.net is set on the Worker itself.
 [assets]
-directory = ".open-next/assets"
-binding = "ASSETS"
+directory = "./dist"
+html_handling = "auto-trailing-slash"
+not_found_handling = "404-page"

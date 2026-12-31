@@ -1,0 +1,33 @@
+/// The WebAssembly face of the field. JavaScript lends the memory once, before the start.
+namespace veins
+
+@export("veins_start")
+pub fn veins_start(
+    mut f: Field, mut nodes: [Spot], mut exits: [u32], mut motes: [Mote], mut points: [Point],
+    seed: u32, width: f32, height: f32, wanted: u32,
+) -> u32 {
+    start(mut f, mut nodes, mut exits, mut motes, mut points, seed, width, height, wanted)
+}
+
+@export("veins_step")
+pub fn veins_step(
+    mut f: Field, nodes: [Spot], exits: [u32], mut motes: [Mote], mut points: [Point],
+    passed_us: u32, x: f32, y: f32, touching: bool,
+) {
+    step(mut f, nodes, exits, mut motes, mut points, passed_us, if touching { .Some(Spot { x, y }) } else { .None })
+}
+
+/// Keeps both exports in the module: a build contains only what its entry calls.
+@export("veins_anchor")
+pub fn anchor(flag: u32) -> u32 {
+    if flag == 0x7665_696e {
+        let f = Field { width: 0.0, height: 0.0, count: 0, beat_us: 0, heal_us: 0, upright: 0 }
+        let nodes: Vec<Spot> = []
+        let exits: Vec<u32> = []
+        let motes: Vec<Mote> = []
+        let points: Vec<Point> = []
+        let _ = veins_start(mut f, mut nodes, mut exits, mut motes, mut points, 0, 0.0, 0.0, 0)
+        veins_step(mut f, nodes, exits, mut motes, mut points, 0, 0.0, 0.0, false)
+    }
+    0
+}
