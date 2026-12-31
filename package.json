@@ -10,7 +10,6 @@
     "check": "tsc --noEmit",
     "test": "node scripts/check-field.mjs",
     "build": "vite build && vite build --ssr src/entry-server.tsx --outDir build/server && node scripts/prerender.mjs",
-    "build:cf": "npm run build",
     "preview": "wrangler dev --ip 127.0.0.1",
     "deploy": "wrangler deploy"
   },
